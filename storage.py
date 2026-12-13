@@ -418,14 +418,6 @@ def migrate_csv_if_needed(
         deduped_by_date[item["run_date"]] = item
     ordered_rows = [deduped_by_date[k] for k in sorted(deduped_by_date)]
 
-    for idx in range(len(ordered_rows) - 1):
-        prev_row = ordered_rows[idx]
-        next_row = ordered_rows[idx + 1]
-        if prev_row["actual_next_price"] is None:
-            actual = next_row["current_price"]
-            prev_row["actual_next_price"] = actual
-            prev_row["abs_error"] = abs(actual - prev_row["predicted_price"])
-
     migrated = 0
     with _db_session(db_path) as conn:
         existing_dates = {
@@ -440,6 +432,31 @@ def migrate_csv_if_needed(
         if to_insert:
             conn.executemany(_UPSERT_FORECAST_SQL, to_insert)
             migrated = len(to_insert)
+
+            all_rows = conn.execute(
+                """
+                SELECT run_date, current_price, predicted_price, actual_next_price
+                FROM forecasts
+                ORDER BY run_date ASC;
+                """
+            ).fetchall()
+            updates: list[tuple[float, float, str]] = []
+            for idx in range(len(all_rows) - 1):
+                curr_row = all_rows[idx]
+                next_row = all_rows[idx + 1]
+                if curr_row["actual_next_price"] is None:
+                    actual = float(next_row["current_price"])
+                    abs_error = abs(actual - float(curr_row["predicted_price"]))
+                    updates.append((actual, abs_error, curr_row["run_date"]))
+            if updates:
+                conn.executemany(
+                    """
+                    UPDATE forecasts
+                    SET actual_next_price = ?, abs_error = ?, updated_at = datetime('now')
+                    WHERE run_date = ?;
+                    """,
+                    updates,
+                )
 
     if migrated:
         logger.info("Migrated %d historical rows from %s", migrated, source)

@@ -303,3 +303,62 @@ def test_migrate_csv_is_atomic_on_malformed_row(tmp_path: Path) -> None:
         migrate_csv_if_needed(csv_file, db_file)
 
     assert list_forecasts(db_file) == []
+
+
+def test_migrate_csv_backfills_across_partial_csv_and_db_overlap(
+    tmp_path: Path,
+) -> None:
+    """Migrating new CSV rows backfills prior open DB rows and vice versa."""
+    db_file = tmp_path / "overlap.db"
+    csv_file = tmp_path / "overlap.csv"
+
+    # Pre-populate DB with 2026-11-24 (open) and 2026-11-26 (open)
+    upsert_forecast(
+        _sample_record(
+            run_date="2026-11-24",
+            current_price=3500.0,
+            predicted_price=3510.0,
+            signal="HOLD",
+        ),
+        db_file,
+    )
+    upsert_forecast(
+        _sample_record(
+            run_date="2026-11-26",
+            current_price=3540.0,
+            predicted_price=3550.0,
+            signal="HOLD",
+        ),
+        db_file,
+    )
+
+    # CSV contains an intermediate row (2026-11-25) and a newer row (2026-11-27)
+    with csv_file.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "Date",
+                "Today_Gold_Price",
+                "Avg_Sentiment",
+                "Article_Count",
+                "Predicted_Tomorrow_Price",
+                "Expected_Move_USD",
+            ]
+        )
+        writer.writerow(["2026-11-24", "3500.0", "0.0", "1", "3510.0", "10.0"])
+        writer.writerow(["2026-11-25", "3525.0", "0.0", "1", "3530.0", "5.0"])
+        writer.writerow(["2026-11-27", "3565.0", "0.0", "1", "3570.0", "5.0"])
+
+    assert migrate_csv_if_needed(csv_file, db_file) == 2
+
+    row_24 = get_forecast("2026-11-24", db_file)
+    row_25 = get_forecast("2026-11-25", db_file)
+    row_26 = get_forecast("2026-11-26", db_file)
+    row_27 = get_forecast("2026-11-27", db_file)
+    assert row_24 is not None and row_24["actual_next_price"] == pytest.approx(3525.0)
+    assert row_24["abs_error"] == pytest.approx(15.0)
+    assert row_25 is not None and row_25["actual_next_price"] == pytest.approx(3540.0)
+    assert row_25["abs_error"] == pytest.approx(10.0)
+    assert row_26 is not None and row_26["actual_next_price"] == pytest.approx(3565.0)
+    assert row_26["abs_error"] == pytest.approx(15.0)
+    assert row_27 is not None and row_27["actual_next_price"] is None
